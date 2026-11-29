@@ -3,6 +3,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import dgram from 'node:dgram';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 
@@ -46,10 +47,79 @@ function connectTV() {
   return connecting;
 }
 
-async function send(payload) {
-  await connectTV();
-  sock.send(JSON.stringify(payload));
+// ---------- auto-discovery: find the TV on the LAN if its IP changed ----------
+async function probe(ip, ms = 1200) {
+  try {
+    const r = await fetch(`http://${ip}:8001/api/v2/`, { signal: AbortSignal.timeout(ms) });
+    const d = (await r.json()).device;
+    return d && /Samsung/i.test(d.type || '') ? d : null;
+  } catch { return null; }
 }
+
+let discovering = null;
+function discoverTV() {
+  if (discovering) return discovering;
+  discovering = (async () => {
+    const subnets = new Set();
+    for (const list of Object.values(os.networkInterfaces())) {
+      for (const a of list || []) {
+        if (a.family === 'IPv4' && !a.internal) subnets.add(a.address.split('.').slice(0, 3).join('.'));
+      }
+    }
+    const found = [];
+    for (const sn of subnets) {
+      const hits = await Promise.all(Array.from({ length: 254 }, (_, i) => `${sn}.${i + 1}`)
+        .map(async (ip) => { const d = await probe(ip); return d ? { ip, d } : null; }));
+      found.push(...hits.filter(Boolean));
+    }
+    // Prefer the TV we paired with before; else the first Samsung TV found.
+    const pick = found.find((f) => config.id && f.d.id === config.id) || found[0];
+    if (pick) {
+      if (pick.ip !== config.ip) console.log(`TV found at new IP ${pick.ip}`);
+      config.ip = pick.ip; config.id = pick.d.id;
+      if (!config.mac && pick.d.wifiMac) config.mac = pick.d.wifiMac;
+      saveConfig();
+    }
+    return pick?.ip || null;
+  })().finally(() => { discovering = null; });
+  return discovering;
+}
+
+// Make sure config.ip points at a live TV; rediscover if not.
+async function ensureIP() {
+  if (config.ip) {
+    const d = await probe(config.ip, 2000);
+    if (d) {
+      if (d.id !== config.id || (!config.mac && d.wifiMac)) {
+        config.id = d.id; config.mac ||= d.wifiMac || ''; saveConfig();
+      }
+      return;
+    }
+  }
+  if (!(await discoverTV())) throw new Error('TV not found on network — is it on and on the same Wi-Fi?');
+}
+
+async function send(payload) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      if (!ready) await ensureIP();
+      await connectTV();
+      sock.send(JSON.stringify(payload));
+      return;
+    } catch (e) {
+      ready = false; sock?.terminate?.(); sock = null;
+      if (attempt === 1) throw e;
+    }
+  }
+}
+
+// Background keep-alive: stay connected so the first tap always works.
+async function keepAlive() {
+  if (ready || connecting) return;
+  try { await ensureIP(); await connectTV(); } catch {}
+}
+setInterval(keepAlive, 20000);
+setTimeout(keepAlive, 500);
 
 const keyPayload = (key, cmd = 'Click') => ({
   method: 'ms.remote.control',
@@ -97,15 +167,16 @@ const routes = {
   'GET /api/status': async () => {
     let info = null;
     if (config.ip) { try { info = (await tvRest('GET', '')).device || null; } catch {} }
+    if (!info) keepAlive(); // TV unreachable → rediscover in background
     return { ip: config.ip, mac: config.mac, paired: !!config.token, connected: ready, online: !!info, info };
   },
   'POST /api/config': async (b) => {
-    if (b.ip !== undefined) { if (b.ip !== config.ip) { config.token = ''; sock?.close(); } config.ip = String(b.ip).trim(); }
+    if (b.ip !== undefined) { if (b.ip !== config.ip) { config.token = ''; config.id = ''; sock?.close(); } config.ip = String(b.ip).trim(); }
     if (b.mac !== undefined) config.mac = String(b.mac).trim();
     saveConfig();
     return { ok: true };
   },
-  'POST /api/pair': async () => { await connectTV(); return { ok: true, paired: !!config.token }; },
+  'POST /api/pair': async () => { await ensureIP(); await connectTV(); return { ok: true, paired: !!config.token }; },
   'POST /api/key': async (b) => {
     if (!/^KEY_[A-Z0-9_]+$/.test(b.key || '')) throw new Error('Bad key');
     const cmd = ['Press', 'Release', 'Click'].includes(b.cmd) ? b.cmd : 'Click';

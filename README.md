@@ -25,3 +25,15 @@ D-pad, volume/channel hold-to-repeat, power, playback, color keys, numeric keypa
 - **Page ▲ / Page ▼** — scroll one screen (CH up/down, which Tizen browser maps to page scroll). Hold to keep scrolling.
 - **Line ▲ / ▼** or swipe mode — fine scroll / move focus.
 - **Open URL** field — launch any page straight in TV browser.
+
+## Always-on / auto-connect
+
+- The server keeps a live connection to the TV and reconnects every 20s if it drops.
+- If the TV's IP changes, the server scans the local network and finds it again (matched by the TV's ID).
+- To start the server at login and restart it on crash (macOS):
+
+```bash
+./scripts/install-autostart.sh
+```
+
+Tip: reserve the TV's IP in your router (DHCP reservation) for fastest reconnects.
