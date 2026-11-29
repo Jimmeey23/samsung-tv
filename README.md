@@ -37,3 +37,10 @@ D-pad, volume/channel hold-to-repeat, power, playback, color keys, numeric keypa
 ```
 
 Tip: reserve the TV's IP in your router (DHCP reservation) for fastest reconnects.
+
+## Use from anywhere (Vercel + ngrok)
+
+- UI is deployed on Vercel: https://samsung-tv-remote-chi.vercel.app
+- The Mac bridge is exposed via an ngrok tunnel (installed by `scripts/install-autostart.sh`).
+- Requests through the tunnel need the PIN (auto-generated in `config.json`, or set `REMOTE_PIN`). 8 wrong tries lock that IP out for 15 min. LAN requests need no PIN.
+- The full one-tap link (tunnel URL + PIN) is printed in `~/Library/Logs/samsung-remote.log` and changes when the tunnel URL changes. For a permanent URL, claim a free static domain in the ngrok dashboard and reinstall with `NGROK_DOMAIN=your-name.ngrok-free.app ./scripts/install-autostart.sh`.

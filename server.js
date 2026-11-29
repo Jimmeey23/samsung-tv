@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dgram from 'node:dgram';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 
@@ -14,7 +15,21 @@ const APP_NAME = Buffer.from('Web Remote').toString('base64');
 
 let config = { ip: process.env.TV_IP || '', mac: process.env.TV_MAC || '', token: '' };
 try { config = { ...config, ...JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')) }; } catch {}
-const saveConfig = () => fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+const saveConfig = () => fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), { mode: 0o600 });
+
+// ---------- remote access PIN (required for requests arriving via the internet tunnel) ----------
+if (process.env.REMOTE_PIN) config.pin = process.env.REMOTE_PIN;
+if (!config.pin) { config.pin = String(crypto.randomInt(10_000_000, 100_000_000)); saveConfig(); }
+const pinOk = (p) => {
+  const a = Buffer.from(String(p || '')), b = Buffer.from(config.pin);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
+const isPrivate = (ip) => /^(::ffff:)?(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip || '');
+// LAN devices talk to the bridge directly; anything via localhost/proxy (e.g. ngrok) must send the PIN.
+const needsPin = (req) => !!req.headers['x-forwarded-for'] || !isPrivate(req.socket.remoteAddress);
+const fails = new Map(); // ip -> { n, until }
+const clientIP = (req) => String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',')[0].trim();
+const ALLOWED_ORIGIN = /^https:\/\/([\w-]+\.)*vercel\.app$|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
 
 // ---------- TV websocket ----------
 let sock = null;
@@ -217,7 +232,25 @@ const routes = {
 
 http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_ORIGIN.test(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Remote-Pin, ngrok-skip-browser-warning');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  }
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   const handler = routes[`${req.method} ${url.pathname}`];
+  if (handler && needsPin(req)) {
+    const ip = clientIP(req), f = fails.get(ip);
+    if (f && f.until > Date.now()) return json(res, 429, { error: 'Too many wrong PINs — try again in 15 min' });
+    if (!pinOk(req.headers['x-remote-pin'])) {
+      const n = (f?.n || 0) + 1;
+      fails.set(ip, { n, until: n >= 8 ? Date.now() + 15 * 60e3 : 0 });
+      return json(res, 401, { error: 'Wrong or missing PIN' });
+    }
+    fails.delete(ip);
+  }
   if (handler) {
     try { json(res, 200, await handler(req.method === 'POST' ? await readBody(req) : {})); }
     catch (e) { json(res, 500, { error: e.message }); }
@@ -232,4 +265,22 @@ http.createServer(async (req, res) => {
   });
 }).listen(PORT, '0.0.0.0', () => {
   console.log(`Samsung remote running → http://localhost:${PORT}  (open from phone via this Mac's LAN IP)`);
+  watchTunnel();
 });
+
+// ---------- print the internet link whenever the ngrok tunnel URL changes ----------
+let tunnelURL = '';
+function watchTunnel() {
+  const check = async () => {
+    try {
+      const r = await fetch('http://127.0.0.1:4040/api/tunnels', { signal: AbortSignal.timeout(2000) });
+      const t = (await r.json()).tunnels?.find((x) => x.public_url?.startsWith('https://'));
+      if (t && t.public_url !== tunnelURL) {
+        tunnelURL = t.public_url;
+        const app = process.env.APP_URL || 'https://samsung-tv-remote.vercel.app';
+        console.log(`Tunnel: ${tunnelURL}\nRemote link: ${app}/#bridge=${encodeURIComponent(tunnelURL)}&pin=${config.pin}`);
+      }
+    } catch {}
+  };
+  check(); setInterval(check, 30000);
+}
