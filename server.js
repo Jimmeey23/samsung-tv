@@ -35,6 +35,7 @@ const ALLOWED_ORIGIN = /^https:\/\/([\w-]+\.)*vercel\.app$|^http:\/\/(localhost|
 let sock = null;
 let ready = false;
 let connecting = null;
+let authFailedAt = 0; // last time the TV rejected/ignored a pairing prompt
 
 function connectTV() {
   if (ready && sock) return Promise.resolve();
@@ -44,15 +45,16 @@ function connectTV() {
     const tok = config.token ? `&token=${config.token}` : '';
     const url = `wss://${config.ip}:8002/api/v2/channels/samsung.remote.control?name=${APP_NAME}${tok}`;
     const ws = new WebSocket(url, { rejectUnauthorized: false, handshakeTimeout: 5000 });
-    const timer = setTimeout(() => { ws.terminate(); fail(new Error('Timed out — accept the prompt on the TV, then retry')); }, 30000);
+    const timer = setTimeout(() => { authFailedAt = Date.now(); ws.terminate(); fail(new Error('Timed out — accept the prompt on the TV, then retry')); }, 30000);
     const fail = (e) => { clearTimeout(timer); connecting = null; ready = false; reject(e); };
     ws.on('message', (raw) => {
       let msg; try { msg = JSON.parse(raw); } catch { return; }
       if (msg.event === 'ms.channel.connect') {
         clearTimeout(timer);
         if (msg.data?.token && msg.data.token !== config.token) { config.token = msg.data.token; saveConfig(); }
-        sock = ws; ready = true; connecting = null; resolve();
+        sock = ws; ready = true; connecting = null; authFailedAt = 0; resolve();
       } else if (msg.event === 'ms.channel.unauthorized') {
+        authFailedAt = Date.now(); ws.terminate();
         fail(new Error('Unauthorized — allow this device on the TV'));
       }
     });
@@ -129,8 +131,11 @@ async function send(payload) {
 }
 
 // Background keep-alive: stay connected so the first tap always works.
+// Never trigger a pairing prompt in the background: only reconnect when already paired,
+// and back off for 10 min after the TV rejects or ignores a prompt.
 async function keepAlive() {
-  if (ready || connecting) return;
+  if (ready || connecting || !config.token) return;
+  if (authFailedAt && Date.now() - authFailedAt < 10 * 60_000) return;
   try { await ensureIP(); await connectTV(); } catch {}
 }
 setInterval(keepAlive, 20000);
